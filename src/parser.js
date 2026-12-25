@@ -21,8 +21,10 @@ export function parseFamNotification({ title = '', text = '' }) {
     return null;
   }
 
-  // Extract amount: ₹100, ₹ 1,250.50, Rs. 500, INR 100
-  const amountMatch = combined.match(/(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)/i);
+  // Extract amount while requiring valid thousands grouping and no more than two paise digits.
+  const amountMatch = combined.match(
+    /(?:₹|rs\.?|inr)\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?![\d,.])/i
+  );
   if (!amountMatch) {
     return null;
   }

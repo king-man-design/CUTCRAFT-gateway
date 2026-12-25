@@ -1,10 +1,27 @@
 import crypto from 'node:crypto';
 import { ImapFlow } from 'imapflow';
 import { parseFamNotification } from './parser.js';
-import { parseWithAI } from './aiParser.js';
 import { expireOldOrders, matchOrderForTransaction, readDb, writeDb } from './store.js';
 
 const FOLDERS_TO_CHECK = ['[Gmail]/Spam', 'INBOX'];
+const EMAIL_POLL_SECONDS =
+  process.env.EMAIL_POLL_SECONDS === undefined || process.env.EMAIL_POLL_SECONDS.trim() === ''
+    ? 10
+    : Number(process.env.EMAIL_POLL_SECONDS);
+if (!Number.isFinite(EMAIL_POLL_SECONDS) || EMAIL_POLL_SECONDS <= 0) {
+  throw new Error('EMAIL_POLL_SECONDS must be a positive number');
+}
+const ALLOWED_SENDERS = (process.env.GMAIL_ALLOWED_SENDERS || '')
+  .split(',')
+  .map((sender) => sender.trim().toLowerCase())
+  .filter(Boolean);
+
+function isAllowedSender(address = '') {
+  const normalized = address.trim().toLowerCase();
+  return ALLOWED_SENDERS.some((allowed) =>
+    allowed.startsWith('@') ? normalized.endsWith(allowed) : normalized === allowed
+  );
+}
 
 function stripHtml(html) {
   return html
@@ -31,9 +48,6 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 15 }) {
 
   try {
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000); // last 24h
-    const db = readDb();
-    if (!Array.isArray(db.processedEmailIds)) db.processedEmailIds = [];
-    let dbChanged = expireOldOrders(db, expiryMinutes);
 
     for (const folder of FOLDERS_TO_CHECK) {
       let lock;
@@ -44,28 +58,34 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 15 }) {
       }
 
       try {
-        const uids = await client.search({ since });
+        const uids = (await client.search({ since })) || [];
         const recentUids = uids.slice(-20); // check up to 20 most recent emails
 
         for await (const msg of client.fetch(recentUids, { envelope: true, source: true })) {
           const msgId = msg.envelope?.messageId || `${folder}:${msg.uid}`;
+          const db = readDb();
           if (db.processedEmailIds.includes(msgId)) continue;
-
-          const subject = msg.envelope?.subject || '';
-          const rawSource = msg.source ? msg.source.toString('utf8') : '';
-          const cleanText = stripHtml(rawSource).slice(0, 3000);
 
           db.processedEmailIds.push(msgId);
           if (db.processedEmailIds.length > 500) {
             db.processedEmailIds = db.processedEmailIds.slice(-300);
           }
-          dbChanged = true;
 
-          let parsed = parseFamNotification({ title: subject, text: cleanText });
-          if (!parsed) {
-            parsed = await parseWithAI({ title: subject, text: cleanText });
+          const subject = msg.envelope?.subject || '';
+          const sender = msg.envelope?.from?.[0]?.address || '';
+          if (!isAllowedSender(sender)) {
+            writeDb(db);
+            continue;
           }
-          if (!parsed) continue;
+
+          const rawSource = msg.source ? msg.source.toString('utf8') : '';
+          const cleanText = stripHtml(rawSource).slice(0, 3000);
+          expireOldOrders(db, expiryMinutes);
+          const parsed = parseFamNotification({ title: subject, text: cleanText });
+          if (!parsed) {
+            writeDb(db);
+            continue;
+          }
 
           const txId = `TX_${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
           const transaction = {
@@ -74,6 +94,7 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 15 }) {
             sender: parsed.sender,
             utr: parsed.utr,
             source: `email:${folder}`,
+            emailSender: sender,
             raw: `${subject} | ${parsed.raw.slice(0, 200)}`,
             receivedAt: new Date().toISOString(),
             matchedOrderId: null,
@@ -85,14 +106,11 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 15 }) {
           }
 
           db.transactions.unshift(transaction);
+          writeDb(db);
         }
       } finally {
         lock.release();
       }
-    }
-
-    if (dbChanged) {
-      writeDb(db);
     }
   } finally {
     await client.logout().catch(() => {});
@@ -104,14 +122,17 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 15 }) {
 export function startEmailPoller({ expiryMinutes = 15 } = {}) {
   const user = process.env.GMAIL_USER;
   const pass = process.env.GMAIL_APP_PASSWORD;
-  const intervalSec = Number(process.env.EMAIL_POLL_SECONDS) || 15;
 
   if (!user || !pass) {
     console.log('Email poller disabled (GMAIL_USER / GMAIL_APP_PASSWORD not set)');
     return;
   }
+  if (ALLOWED_SENDERS.length === 0) {
+    console.log('Email poller disabled (GMAIL_ALLOWED_SENDERS is required)');
+    return;
+  }
 
-  console.log(`Email poller enabled for ${user} (checking Spam & INBOX every ${intervalSec}s)`);
+  console.log(`Email poller enabled for ${user} (checking configured senders every ${EMAIL_POLL_SECONDS}s)`);
 
   let running = false;
   const run = async () => {
@@ -127,5 +148,5 @@ export function startEmailPoller({ expiryMinutes = 15 } = {}) {
   };
 
   run();
-  setInterval(run, intervalSec * 1000);
+  setInterval(run, EMAIL_POLL_SECONDS * 1000);
 }

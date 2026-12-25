@@ -1,36 +1,83 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const DATA_DIR = path.resolve('data');
-const DB_PATH = path.join(DATA_DIR, 'db.json');
+const DB_PATH = process.env.DB_PATH
+  ? path.resolve(process.env.DB_PATH)
+  : path.resolve('data/db.json');
 
 const DEFAULT_DB = {
   orders: [],
   transactions: [],
+  processedEmailIds: [],
 };
 
 function ensureDb() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
   if (!fs.existsSync(DB_PATH)) {
-    fs.writeFileSync(DB_PATH, JSON.stringify(DEFAULT_DB, null, 2));
+    writeDb(DEFAULT_DB);
   }
+}
+
+function validateDb(db) {
+  if (
+    !db ||
+    typeof db !== 'object' ||
+    !Array.isArray(db.orders) ||
+    !Array.isArray(db.transactions)
+  ) {
+    throw new Error('Database has an invalid structure');
+  }
+  if (!Array.isArray(db.processedEmailIds)) db.processedEmailIds = [];
+  return db;
 }
 
 export function readDb() {
   ensureDb();
+  let raw;
   try {
-    const raw = fs.readFileSync(DB_PATH, 'utf-8');
-    return JSON.parse(raw);
-  } catch {
-    return { ...DEFAULT_DB };
+    raw = fs.readFileSync(DB_PATH, 'utf8');
+  } catch (error) {
+    throw new Error(`Unable to read database: ${error.message}`, { cause: error });
+  }
+
+  try {
+    return validateDb(JSON.parse(raw));
+  } catch (error) {
+    throw new Error(`Database is damaged or invalid: ${error.message}`, { cause: error });
   }
 }
 
 export function writeDb(db) {
-  ensureDb();
-  fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2));
+  validateDb(db);
+  const directory = path.dirname(DB_PATH);
+  fs.mkdirSync(directory, { recursive: true });
+  const tempPath = path.join(
+    directory,
+    `.${path.basename(DB_PATH)}.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`
+  );
+
+  let file;
+  try {
+    file = fs.openSync(tempPath, 'wx', 0o600);
+    fs.writeFileSync(file, JSON.stringify(db, null, 2));
+    fs.fsyncSync(file);
+    fs.closeSync(file);
+    file = undefined;
+    fs.renameSync(tempPath, DB_PATH);
+  } catch (error) {
+    if (file !== undefined) fs.closeSync(file);
+    try {
+      fs.unlinkSync(tempPath);
+    } catch (cleanupError) {
+      if (cleanupError.code !== 'ENOENT') {
+        throw new Error(`Database write failed and temporary file cleanup failed: ${cleanupError.message}`, {
+          cause: error,
+        });
+      }
+    }
+    throw new Error(`Unable to write database: ${error.message}`, { cause: error });
+  }
 }
 
 export function expireOldOrders(db, expiryMinutes = 5) {
@@ -47,63 +94,88 @@ export function expireOldOrders(db, expiryMinutes = 5) {
   return changed;
 }
 
+function amountToPaise(amount) {
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const scaled = amount * 100;
+  const paise = Math.round(scaled);
+  return Number.isSafeInteger(paise) && Math.abs(scaled - paise) <= 1e-7 ? paise : null;
+}
+
+function setPaid(order, transaction, latePayment) {
+  order.latePayment = latePayment;
+  order.status = 'PAID';
+  order.paidAt = transaction.receivedAt;
+  order.transactionId = transaction.txId;
+  transaction.matchedOrderId = order.orderId;
+}
+
 /**
- * Matches an incoming credit amount against the oldest PENDING order first.
- * If none is PENDING, checks recently EXPIRED orders (last 30 mins) so late payments aren't lost.
+ * Matches a verified Gmail notification only when its reference identifies one order,
+ * or exactly one eligible order has the received amount.
  */
 export function matchOrderForTransaction(db, transaction) {
-  const amt = transaction.amount;
-  const rawUpper = (transaction.raw || '').toUpperCase();
+  const amountPaise = amountToPaise(transaction.amount);
+  if (amountPaise === null) {
+    transaction.matchReason = 'invalid_amount';
+    return null;
+  }
 
-  // Priority 1: Direct session/orderId match if UPI note (tn) appeared in notification/email
+  const utr = typeof transaction.utr === 'string' ? transaction.utr.trim().toUpperCase() : '';
+  if (
+    utr &&
+    db.transactions.some(
+      (existing) => typeof existing.utr === 'string' && existing.utr.trim().toUpperCase() === utr
+    )
+  ) {
+    transaction.matchReason = 'duplicate_transaction';
+    return null;
+  }
+
+  const rawUpper = (transaction.raw || '').toUpperCase();
   const idMatch = rawUpper.match(/FAM_[A-F0-9]{8}/);
   if (idMatch) {
     const directOrder = db.orders.find(
-      (o) =>
-        o.orderId === idMatch[0] &&
-        (o.status === 'PENDING' || o.status === 'EXPIRED') &&
-        Math.abs(o.amount - amt) < 0.01
+      (order) =>
+        order.orderId === idMatch[0] &&
+        (order.status === 'PENDING' || order.status === 'EXPIRED') &&
+        amountToPaise(order.amount) === amountPaise
     );
     if (directOrder) {
-      directOrder.latePayment = directOrder.status === 'EXPIRED';
-      directOrder.status = 'PAID';
-      directOrder.paidAt = transaction.receivedAt;
-      directOrder.transactionId = transaction.txId;
-      transaction.matchedOrderId = directOrder.orderId;
+      setPaid(directOrder, transaction, directOrder.status === 'EXPIRED');
       return directOrder;
     }
+    transaction.matchReason = 'order_reference_mismatch';
+    return null;
   }
 
-  // Priority 2: Match oldest PENDING order with exact amount
-  const pendingOrder = [...db.orders]
-    .reverse()
-    .find((o) => o.status === 'PENDING' && Math.abs(o.amount - amt) < 0.01);
-
-  if (pendingOrder) {
-    pendingOrder.status = 'PAID';
-    pendingOrder.paidAt = transaction.receivedAt;
-    pendingOrder.transactionId = transaction.txId;
-    pendingOrder.latePayment = false;
-    transaction.matchedOrderId = pendingOrder.orderId;
-    return pendingOrder;
+  const pending = db.orders.filter(
+    (order) => order.status === 'PENDING' && amountToPaise(order.amount) === amountPaise
+  );
+  if (pending.length > 1) {
+    transaction.matchReason = 'ambiguous_pending_orders';
+    return null;
+  }
+  if (pending.length === 1) {
+    setPaid(pending[0], transaction, false);
+    return pending[0];
   }
 
   const lateCutoff = Date.now() - 30 * 60 * 1000;
-  const expiredOrder = db.orders.find(
-    (o) =>
-      o.status === 'EXPIRED' &&
-      Math.abs(o.amount - amt) < 0.01 &&
-      new Date(o.createdAt).getTime() >= lateCutoff
+  const expired = db.orders.filter(
+    (order) =>
+      order.status === 'EXPIRED' &&
+      amountToPaise(order.amount) === amountPaise &&
+      new Date(order.createdAt).getTime() >= lateCutoff
   );
-
-  if (expiredOrder) {
-    expiredOrder.status = 'PAID';
-    expiredOrder.paidAt = transaction.receivedAt;
-    expiredOrder.transactionId = transaction.txId;
-    expiredOrder.latePayment = true;
-    transaction.matchedOrderId = expiredOrder.orderId;
-    return expiredOrder;
+  if (expired.length > 1) {
+    transaction.matchReason = 'ambiguous_expired_orders';
+    return null;
+  }
+  if (expired.length === 1) {
+    setPaid(expired[0], transaction, true);
+    return expired[0];
   }
 
+  transaction.matchReason = 'no_matching_order';
   return null;
 }
