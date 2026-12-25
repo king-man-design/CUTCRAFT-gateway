@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import { ImapFlow } from 'imapflow';
 import { parseFamNotification } from './parser.js';
-import { expireOldOrders, matchOrderForTransaction, readDb, writeDb } from './store.js';
+import {
+  expireOldOrders,
+  isEmailProcessed,
+  markEmailProcessed,
+  processEmailTransaction,
+} from './store.js';
 
 const FOLDERS_TO_CHECK = ['[Gmail]/Spam', 'INBOX'];
 const EMAIL_POLL_SECONDS =
@@ -34,8 +39,13 @@ function stripHtml(html) {
     .trim();
 }
 
-export async function pollGmailOnce({ user, pass, expiryMinutes = 15 }) {
-  const client = new ImapFlow({
+export async function pollGmailOnce({
+  user,
+  pass,
+  expiryMinutes = 15,
+  createClient = (options) => new ImapFlow(options),
+}) {
+  const client = createClient({
     host: 'imap.gmail.com',
     port: 993,
     secure: true,
@@ -63,31 +73,21 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 15 }) {
 
         for await (const msg of client.fetch(recentUids, { envelope: true, source: true })) {
           const msgId = msg.envelope?.messageId || `${folder}:${msg.uid}`;
-          const db = readDb();
-          if (db.processedEmailIds.includes(msgId)) continue;
-
-          db.processedEmailIds.push(msgId);
-          if (db.processedEmailIds.length > 500) {
-            db.processedEmailIds = db.processedEmailIds.slice(-300);
-          }
-
           const subject = msg.envelope?.subject || '';
           const sender = msg.envelope?.from?.[0]?.address || '';
-          if (!isAllowedSender(sender)) {
-            writeDb(db);
-            continue;
-          }
+          if (!isAllowedSender(sender)) continue;
+          if (await isEmailProcessed(msgId)) continue;
 
           const rawSource = msg.source ? msg.source.toString('utf8') : '';
           const cleanText = stripHtml(rawSource).slice(0, 3000);
-          expireOldOrders(db, expiryMinutes);
+          await expireOldOrders();
           const parsed = parseFamNotification({ title: subject, text: cleanText });
           if (!parsed) {
-            writeDb(db);
+            await markEmailProcessed(msgId);
             continue;
           }
 
-          const txId = `TX_${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+          const txId = `TX_${crypto.createHash('sha256').update(msgId).digest('hex').toUpperCase()}`;
           const transaction = {
             txId,
             amount: parsed.amount,
@@ -99,14 +99,15 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 15 }) {
             receivedAt: new Date().toISOString(),
             matchedOrderId: null,
           };
-
-          const matchedOrder = matchOrderForTransaction(db, transaction);
-          if (matchedOrder) {
+          const references = [...new Set(transaction.raw.toUpperCase().match(/FAM_[A-F0-9]{8}/g) || [])];
+          const result = await processEmailTransaction(
+            transaction,
+            references.length === 1 ? references[0] : null
+          );
+          if (result.matchedOrderId) {
             matchedCount++;
           }
-
-          db.transactions.unshift(transaction);
-          writeDb(db);
+          await markEmailProcessed(msgId);
         }
       } finally {
         lock.release();
