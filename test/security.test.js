@@ -157,7 +157,7 @@ function makeTransaction(overrides = {}) {
   };
 }
 
-test('payment reference selects the matching order and amount-only ambiguity stays pending', () => {
+test('payment reference selects the matching order', () => {
   const referenced = makeOrder('FAM_AAAAAAAA', 125);
   const other = makeOrder('FAM_BBBBBBBB', 125);
   const db = { orders: [referenced, other], transactions: [] };
@@ -166,15 +166,36 @@ test('payment reference selects the matching order and amount-only ambiguity sta
   assert.equal(matchOrderForTransaction(db, transaction), referenced);
   assert.equal(referenced.status, 'PAID');
   assert.equal(other.status, 'PENDING');
+});
 
-  const ambiguous = {
-    orders: [makeOrder('FAM_CCCCCCCC', 125), makeOrder('FAM_DDDDDDDD', 125)],
-    transactions: [],
-  };
-  const result = makeTransaction({ utr: '999999999999' });
-  assert.equal(matchOrderForTransaction(ambiguous, result), null);
-  assert.equal(result.matchReason, 'ambiguous_pending_orders');
-  assert.deepEqual(ambiguous.orders.map((order) => order.status), ['PENDING', 'PENDING']);
+test('same amount without an order reference cannot mark an order paid', () => {
+  const order = makeOrder('FAM_CCCCCCCC', 125);
+  const db = { orders: [order], transactions: [] };
+  const transaction = makeTransaction({ raw: 'Payment received Rs. 125' });
+
+  assert.equal(matchOrderForTransaction(db, transaction), null);
+  assert.equal(transaction.matchReason, 'missing_order_reference');
+  assert.equal(order.status, 'PENDING');
+  assert.equal(order.paidAt, null);
+});
+
+test('matching reference with a wrong amount or unknown reference is rejected', () => {
+  const order = makeOrder('FAM_DDDDDDDD', 125);
+  const db = { orders: [order], transactions: [] };
+
+  const wrongAmount = makeTransaction({
+    amount: 124,
+    raw: 'Payment received Rs. 124 FAM_DDDDDDDD',
+  });
+  assert.equal(matchOrderForTransaction(db, wrongAmount), null);
+  assert.equal(wrongAmount.matchReason, 'order_reference_mismatch');
+
+  const unknownReference = makeTransaction({
+    raw: 'Payment received Rs. 125 FAM_FFFFFFFF',
+  });
+  assert.equal(matchOrderForTransaction(db, unknownReference), null);
+  assert.equal(unknownReference.matchReason, 'order_reference_mismatch');
+  assert.equal(order.status, 'PENDING');
 });
 
 test('payment parser accepts valid grouped amounts and rejects malformed precision/grouping', () => {
@@ -186,13 +207,13 @@ test('payment parser accepts valid grouped amounts and rejects malformed precisi
 test('duplicate transaction references cannot pay another order', () => {
   const first = makeOrder('FAM_EEEEEEEE', 125);
   const db = { orders: [first], transactions: [] };
-  const originalTransaction = makeTransaction();
+  const originalTransaction = makeTransaction({ raw: 'Payment received Rs. 125 FAM_EEEEEEEE' });
   assert.equal(matchOrderForTransaction(db, originalTransaction), first);
   db.transactions.push(originalTransaction);
 
   const second = makeOrder('FAM_FFFFFFFF', 125);
   db.orders.push(second);
-  const duplicate = makeTransaction();
+  const duplicate = makeTransaction({ raw: 'Payment received Rs. 125 FAM_FFFFFFFF' });
   assert.equal(matchOrderForTransaction(db, duplicate), null);
   assert.equal(duplicate.matchReason, 'duplicate_transaction');
   assert.equal(second.status, 'PENDING');

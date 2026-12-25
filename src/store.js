@@ -110,16 +110,10 @@ function setPaid(order, transaction, latePayment) {
 }
 
 /**
- * Matches a verified Gmail notification only when its reference identifies one order,
- * or exactly one eligible order has the received amount.
+ * Matches a verified Gmail notification only when it contains the exact
+ * generated reference for an eligible order and the received amount matches.
  */
 export function matchOrderForTransaction(db, transaction) {
-  const amountPaise = amountToPaise(transaction.amount);
-  if (amountPaise === null) {
-    transaction.matchReason = 'invalid_amount';
-    return null;
-  }
-
   const utr = typeof transaction.utr === 'string' ? transaction.utr.trim().toUpperCase() : '';
   if (
     utr &&
@@ -132,11 +126,22 @@ export function matchOrderForTransaction(db, transaction) {
   }
 
   const rawUpper = (transaction.raw || '').toUpperCase();
-  const idMatch = rawUpper.match(/FAM_[A-F0-9]{8}/);
-  if (idMatch) {
+  const references = [...new Set(rawUpper.match(/FAM_[A-F0-9]{8}/g) || [])];
+  if (references.length === 0) {
+    transaction.matchReason = 'missing_order_reference';
+    return null;
+  }
+
+  if (references.length === 1) {
+    const amountPaise = amountToPaise(transaction.amount);
+    if (amountPaise === null) {
+      transaction.matchReason = 'order_reference_mismatch';
+      return null;
+    }
+
     const directOrder = db.orders.find(
       (order) =>
-        order.orderId === idMatch[0] &&
+        order.orderId === references[0] &&
         (order.status === 'PENDING' || order.status === 'EXPIRED') &&
         amountToPaise(order.amount) === amountPaise
     );
@@ -147,35 +152,6 @@ export function matchOrderForTransaction(db, transaction) {
     transaction.matchReason = 'order_reference_mismatch';
     return null;
   }
-
-  const pending = db.orders.filter(
-    (order) => order.status === 'PENDING' && amountToPaise(order.amount) === amountPaise
-  );
-  if (pending.length > 1) {
-    transaction.matchReason = 'ambiguous_pending_orders';
-    return null;
-  }
-  if (pending.length === 1) {
-    setPaid(pending[0], transaction, false);
-    return pending[0];
-  }
-
-  const lateCutoff = Date.now() - 30 * 60 * 1000;
-  const expired = db.orders.filter(
-    (order) =>
-      order.status === 'EXPIRED' &&
-      amountToPaise(order.amount) === amountPaise &&
-      new Date(order.createdAt).getTime() >= lateCutoff
-  );
-  if (expired.length > 1) {
-    transaction.matchReason = 'ambiguous_expired_orders';
-    return null;
-  }
-  if (expired.length === 1) {
-    setPaid(expired[0], transaction, true);
-    return expired[0];
-  }
-
-  transaction.matchReason = 'no_matching_order';
+  transaction.matchReason = 'order_reference_mismatch';
   return null;
 }
