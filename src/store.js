@@ -125,7 +125,6 @@ export async function listPendingOrders() {
   const rows = await request('orders', {
     query: {
       select: 'order_id,amount,status,device_id',
-      status: 'in.(PENDING,EXPIRED)',
       created_at: `gte.${new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()}`,
     },
   });
