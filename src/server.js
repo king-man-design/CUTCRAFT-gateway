@@ -170,10 +170,6 @@ const createOrderHandler = asyncRoute(async (req, res) => {
   if (deviceId !== null && (typeof deviceId !== 'string' || deviceId.length > 128)) {
     return res.status(400).json({ ok: false, error: 'deviceId must be a string of at most 128 characters' });
   }
-  if (typeof uniquePaise !== 'boolean') {
-    return res.status(400).json({ ok: false, error: 'uniquePaise must be a boolean' });
-  }
-
   await expireOldOrders();
   const pendingOrders = await listPendingOrders();
 
