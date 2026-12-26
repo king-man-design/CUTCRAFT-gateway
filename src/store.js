@@ -123,7 +123,10 @@ export async function getOrder(orderId) {
 
 export async function listPendingOrders() {
   const rows = await request('orders', {
-    query: { select: 'order_id,amount,status,device_id', status: 'eq.PENDING' },
+    query: {
+      select: 'order_id,amount,status,device_id',
+      created_at: `gte.${new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()}`,
+    },
   });
   return (rows || []).map((row) => ({
     orderId: row.order_id,

@@ -39,6 +39,11 @@ function stripHtml(html) {
     .trim();
 }
 
+function messageReceivedAt(msg) {
+  const date = new Date(msg.internalDate || msg.envelope?.date || Date.now());
+  return Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString();
+}
+
 export async function pollGmailOnce({
   user,
   pass,
@@ -57,21 +62,23 @@ export async function pollGmailOnce({
   let matchedCount = 0;
 
   try {
-    const since = new Date(Date.now() - 24 * 60 * 60 * 1000); // last 24h
-
+    const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
     for (const folder of FOLDERS_TO_CHECK) {
       let lock;
       try {
         lock = await client.getMailboxLock(folder);
       } catch {
-        continue; // Folder might not exist
+        continue;
       }
 
       try {
         const uids = (await client.search({ since })) || [];
-        const recentUids = uids.slice(-20); // check up to 20 most recent emails
-
-        for await (const msg of client.fetch(recentUids, { envelope: true, source: true })) {
+        const recentUids = uids.slice(-20);
+        for await (const msg of client.fetch(recentUids, {
+          envelope: true,
+          source: true,
+          internalDate: true,
+        })) {
           const msgId = msg.envelope?.messageId || `${folder}:${msg.uid}`;
           const subject = msg.envelope?.subject || '';
           const sender = msg.envelope?.from?.[0]?.address || '';
@@ -95,8 +102,9 @@ export async function pollGmailOnce({
             utr: parsed.utr,
             source: `email:${folder}`,
             emailSender: sender,
-            raw: `${subject} | ${parsed.raw.slice(0, 200)}`,
-            receivedAt: new Date().toISOString(),
+            raw: `${subject} | ${parsed.raw.slice(0, 1000)}`,
+            // Use Gmail's received timestamp, not the time the poller processed the message.
+            receivedAt: messageReceivedAt(msg),
             matchedOrderId: null,
           };
           const references = [...new Set(transaction.raw.toUpperCase().match(/FAM_[A-F0-9]{8}/g) || [])];
@@ -104,9 +112,7 @@ export async function pollGmailOnce({
             transaction,
             references.length === 1 ? references[0] : null
           );
-          if (result.matchedOrderId) {
-            matchedCount++;
-          }
+          if (result.matchedOrderId) matchedCount++;
           await markEmailProcessed(msgId);
         }
       } finally {
@@ -123,7 +129,6 @@ export async function pollGmailOnce({
 export function startEmailPoller({ expiryMinutes = 15 } = {}) {
   const user = process.env.GMAIL_USER;
   const pass = process.env.GMAIL_APP_PASSWORD;
-
   if (!user || !pass) {
     console.log('Email poller disabled (GMAIL_USER / GMAIL_APP_PASSWORD not set)');
     return;
@@ -134,7 +139,6 @@ export function startEmailPoller({ expiryMinutes = 15 } = {}) {
   }
 
   console.log(`Email poller enabled for ${user} (checking configured senders every ${EMAIL_POLL_SECONDS}s)`);
-
   let running = false;
   const run = async () => {
     if (running) return;
@@ -147,7 +151,6 @@ export function startEmailPoller({ expiryMinutes = 15 } = {}) {
       running = false;
     }
   };
-
   run();
   setInterval(run, EMAIL_POLL_SECONDS * 1000);
 }
