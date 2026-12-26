@@ -153,7 +153,7 @@ app.get('/health', (_req, res) => {
 });
 
 const createOrderHandler = asyncRoute(async (req, res) => {
-  const { amount, note = '', metadata = {}, uniquePaise = true, deviceId = null } = req.body || {};
+  const { amount, note = '', metadata = {}, deviceId = null } = req.body || {};
   const baseAmount = validateAmount(amount);
   if (baseAmount === null) {
     return res.status(400).json({
@@ -186,24 +186,20 @@ const createOrderHandler = asyncRoute(async (req, res) => {
   }
 
   let finalAmount = baseAmount;
-  if (uniquePaise) {
-    const activeAmounts = new Set(
-      pendingOrders
-        .filter((order) => !deviceId || order.deviceId !== deviceId)
-        .map((order) => Math.round(order.amount * 100))
-    );
-    let found = false;
-    for (let paise = 0; paise <= 99; paise++) {
-      const candidatePaise = Math.round(baseAmount * 100) + paise;
-      if (candidatePaise / 100 <= MAX_ORDER_AMOUNT && !activeAmounts.has(candidatePaise)) {
-        finalAmount = candidatePaise / 100;
-        found = true;
-        break;
-      }
+  // Enforce unique paise server-side. Client-supplied flags must never disable
+  // the unique amount required for safe email-to-order reconciliation.
+  const recentAmounts = new Set(pendingOrders.map((order) => Math.round(order.amount * 100)));
+  let foundUniqueAmount = false;
+  for (let paise = 0; paise <= 99; paise++) {
+    const candidatePaise = Math.round(baseAmount * 100) + paise;
+    if (candidatePaise / 100 <= MAX_ORDER_AMOUNT && !recentAmounts.has(candidatePaise)) {
+      finalAmount = candidatePaise / 100;
+      foundUniqueAmount = true;
+      break;
     }
-    if (!found) {
-      return res.status(409).json({ ok: false, error: 'No unique amount is available within MAX_ORDER_AMOUNT' });
-    }
+  }
+  if (!foundUniqueAmount) {
+    return res.status(409).json({ ok: false, error: 'No unique amount is available within MAX_ORDER_AMOUNT' });
   }
 
   let orderId;
